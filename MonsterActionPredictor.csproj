@@ -29,5 +29,8 @@
     <MakeDir Directories="$(Sts2Dir)\mods\" />
     <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(Sts2Dir)\mods\$(MSBuildProjectName)\" />
     <Copy SourceFiles="$(MSBuildProjectName).json" DestinationFolder="$(Sts2Dir)/mods/$(MSBuildProjectName)/" />
+    <Copy SourceFiles="$(MSBuildProjectName).config.json"
+          DestinationFolder="$(Sts2Dir)/mods/$(MSBuildProjectName)/"
+          Condition="!Exists('$(Sts2Dir)/mods/$(MSBuildProjectName)/$(MSBuildProjectName).config.json')" />
   </Target>
 </Project>

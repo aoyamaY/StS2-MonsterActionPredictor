@@ -1,7 +1,9 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Reflection;
+using System.Text.Json;
 using Godot;
 using HarmonyLib;
 using MegaCrit.Sts2.Core.Combat;
@@ -23,10 +25,15 @@ namespace MonsterActionPredictor
         public static Dictionary<Creature, NActionPredictor> Predictors = new Dictionary<Creature, NActionPredictor>();
         private static readonly int PREDICTION_COUNT = 2;
         public static bool EnableDebugLog = true;
+        public static float PredictionScale { get; private set; } = 0.6f;
+        public static float PredictionOpacity { get; private set; } = 0.5f;
+        public static bool EnablePositionDebug { get; private set; }
+        public static float PredictionHorizontalOffset { get; private set; }
         
-        private static int _pendingPredictions;
-        private static int _rngCounterBeforeRollMoves;
-        private static List<Creature> _creaturesToPredict = new List<Creature>();
+        private static bool _predictionRefreshScheduled;
+        private static ICombatState? _scheduledCombatState;
+        private static readonly FieldInfo MonsterMoveStateMachineField = typeof(MonsterModel).GetField("_moveStateMachine", BindingFlags.NonPublic | BindingFlags.Instance)
+            ?? throw new MissingFieldException(typeof(MonsterModel).FullName, "_moveStateMachine");
 
         public static void Log(string message)
         {
@@ -38,31 +45,150 @@ namespace MonsterActionPredictor
 
         public static void Initialize()
         {
+            LoadConfig();
             _harmony = new Harmony("MonsterActionPredictor");
             _harmony.PatchAll(Assembly.GetExecutingAssembly());
             GD.Print("Monster Action Predictor mod initialized!");
         }
 
-        public static void UpdatePrediction(Creature creature, int rngCounter)
+        private static void LoadConfig()
         {
-            if (creature?.Monster == null)
+            var assemblyDirectory = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
+            if (string.IsNullOrEmpty(assemblyDirectory))
+            {
+                GD.PrintErr("[MonsterActionPredictor] Could not determine the mod directory; using default display settings.");
+                return;
+            }
+
+            var configPath = Path.Combine(assemblyDirectory, "MonsterActionPredictor.config.json");
+            if (!File.Exists(configPath))
+            {
+                GD.PrintErr($"[MonsterActionPredictor] Config file not found at {configPath}; using default display settings.");
+                return;
+            }
+
+            try
+            {
+                var json = File.ReadAllText(configPath);
+                var config = JsonSerializer.Deserialize<PredictorConfig>(json, new JsonSerializerOptions
+                {
+                    PropertyNameCaseInsensitive = true,
+                    ReadCommentHandling = JsonCommentHandling.Skip,
+                    AllowTrailingCommas = true
+                });
+
+                if (config == null)
+                {
+                    GD.PrintErr("[MonsterActionPredictor] Config file is empty; using default display settings.");
+                    return;
+                }
+
+                PredictionScale = Math.Clamp(config.PredictionScale, 0.1f, 3.0f);
+                PredictionOpacity = Math.Clamp(config.PredictionOpacity, 0.0f, 1.0f);
+                EnablePositionDebug = config.EnablePositionDebug;
+                PredictionHorizontalOffset = Math.Clamp(config.PredictionHorizontalOffset, -1000f, 1000f);
+                GD.Print($"[MonsterActionPredictor] Loaded config: scale={PredictionScale}, opacity={PredictionOpacity}, positionDebug={EnablePositionDebug}, horizontalOffset={PredictionHorizontalOffset}");
+            }
+            catch (Exception e)
+            {
+                GD.PrintErr($"[MonsterActionPredictor] Failed to read config; using default display settings: {e.Message}");
+            }
+        }
+
+        public static void UpdatePrediction(Creature creature)
+        {
+            var combatState = creature?.CombatState;
+            if (creature?.Monster == null || combatState == null)
             {
                 return;
             }
 
-            if (Predictors.TryGetValue(creature, out var predictor))
+            RefreshPredictions(combatState, logPredictions: false);
+        }
+
+        public static void UnregisterPredictor(Creature creature, NActionPredictor predictor)
+        {
+            if (creature != null && Predictors.TryGetValue(creature, out var registeredPredictor) && ReferenceEquals(registeredPredictor, predictor))
             {
-                var moves = PredictMoves(creature.Monster, PREDICTION_COUNT, rngCounter);
-                predictor.UpdateMoves(moves, creature);
+                Predictors.Remove(creature);
             }
         }
 
-        private static void LogAllPredictions(int rngCounter)
+        public static bool HandlePositionDebugInput(NActionPredictor source, InputEvent inputEvent)
         {
-            Log($"[MonsterActionPredictor] ========== TURN PREDICTIONS (rngCounter: {rngCounter}) ==========");
-            foreach (var kvp in Predictors)
+            if (!EnablePositionDebug || inputEvent is not InputEventKey { Pressed: true, Echo: false, CtrlPressed: true } keyEvent)
             {
-                var creature = kvp.Key;
+                return false;
+            }
+
+            var inputOwner = Predictors.Values.FirstOrDefault(predictor => GodotObject.IsInstanceValid(predictor) && predictor.IsInsideTree());
+            if (!ReferenceEquals(source, inputOwner))
+            {
+                return false;
+            }
+
+            int delta = GetPositionDebugDelta(keyEvent.Keycode);
+            if (delta == 0)
+            {
+                delta = GetPositionDebugDelta(keyEvent.PhysicalKeycode);
+            }
+            if (delta == 0)
+            {
+                return false;
+            }
+
+            PredictionHorizontalOffset = Math.Clamp(PredictionHorizontalOffset + delta, -1000f, 1000f);
+            foreach (var predictor in Predictors.Values.ToList())
+            {
+                if (GodotObject.IsInstanceValid(predictor))
+                {
+                    predictor.RequestPositionUpdate();
+                }
+            }
+
+            GD.Print($"[MonsterActionPredictor] Position debug: horizontalOffset={PredictionHorizontalOffset:+0;-0;0}px");
+            return true;
+        }
+
+        private static int GetPositionDebugDelta(Key key)
+        {
+            return key switch
+            {
+                Key.Minus or Key.KpSubtract => -1,
+                Key.Plus or Key.Equal or Key.KpAdd => 1,
+                _ => 0
+            };
+        }
+
+        private static void RefreshPredictions(ICombatState combatState, bool logPredictions)
+        {
+            if (!combatState.Enemies.Any(Predictors.ContainsKey))
+            {
+                return;
+            }
+
+            var predictions = PredictMoves(combatState, PREDICTION_COUNT);
+            if (logPredictions)
+            {
+                LogAllPredictions(combatState, predictions);
+            }
+
+            foreach (var creature in combatState.Enemies)
+            {
+                if (Predictors.TryGetValue(creature, out var predictor) && predictions.TryGetValue(creature, out var moves))
+                {
+                    predictor.UpdateMoves(moves, creature);
+                }
+            }
+        }
+
+        private static void LogAllPredictions(ICombatState combatState, IReadOnlyDictionary<Creature, List<MoveState>> predictions)
+        {
+            Log("[MonsterActionPredictor] ========== TURN PREDICTIONS ==========");
+            foreach (var creature in combatState.Enemies)
+            {
+                if (!Predictors.ContainsKey(creature)) continue;
+
                 var monster = creature.Monster;
                 if (monster?.MoveStateMachine == null) continue;
 
@@ -82,7 +208,9 @@ namespace MonsterActionPredictor
                     }
                 }
 
-                var moves = PredictMoves(monster, PREDICTION_COUNT, rngCounter);
+                var moves = predictions.TryGetValue(creature, out var predictedMoves)
+                    ? predictedMoves
+                    : new List<MoveState>();
                 Log($"[{creature.Name}][{creature.SlotName}] === FUTURE ({moves.Count} turns) ===");
                 
                 int accumulatedStrength = GetBuffAmount(monster);
@@ -182,43 +310,62 @@ namespace MonsterActionPredictor
             return null;
         }
 
-        private static List<MoveState> PredictMoves(MonsterModel monster, int count, int rngCounter)
+        private static Dictionary<Creature, List<MoveState>> PredictMoves(ICombatState combatState, int count)
         {
-            var predictions = new List<MoveState>();
-            if (monster == null)
-            {
-                return predictions;
-            }
+            var predictions = new Dictionary<Creature, List<MoveState>>();
 
             try
             {
-                if (monster.MoveStateMachine == null) return predictions;
-
-                var currentStateField = typeof(MonsterMoveStateMachine).GetField("_currentState", BindingFlags.NonPublic | BindingFlags.Instance);
-                var currentState = (MonsterState)currentStateField.GetValue(monster.MoveStateMachine);
-                if (currentState?.Id == "STUNNED") return predictions;
-
-                var combatState = monster.Creature.CombatState;
-                if (combatState == null)
+                var monsters = combatState.Enemies
+                    .Where(creature => creature.Monster?.MoveStateMachine != null)
+                    .ToList();
+                if (monsters.Count == 0)
                 {
                     return predictions;
                 }
 
-                var clonedMachine = CloneStateMachine(monster.MoveStateMachine);
                 var targets = combatState.PlayerCreatures;
-                var rng = new Rng(monster.RunRng.MonsterAi.Seed, rngCounter);
+                var rng = new Rng(combatState.RunState.Rng.MonsterAi.ToSerializable());
+                var clonedMachines = new Dictionary<Creature, MonsterMoveStateMachine>();
+                var currentStateField = typeof(MonsterMoveStateMachine).GetField("_currentState", BindingFlags.NonPublic | BindingFlags.Instance);
 
-                SetPerformedFirstMove(clonedMachine, true);
+                foreach (var creature in monsters)
+                {
+                    predictions[creature] = new List<MoveState>();
+                    var machine = creature.Monster?.MoveStateMachine;
+                    if (machine == null)
+                    {
+                        continue;
+                    }
+
+                    var currentState = currentStateField?.GetValue(machine) as MonsterState;
+                    if (currentState?.Id == "STUNNED")
+                    {
+                        continue;
+                    }
+
+                    var clonedMachine = CloneStateMachine(machine);
+                    SetPerformedFirstMove(clonedMachine, true);
+                    clonedMachines[creature] = clonedMachine;
+                }
 
                 for (int i = 0; i < count; i++)
                 {
-                    var nextMove = clonedMachine.RollMove(targets, monster.Creature, rng);
-                    predictions.Add(nextMove);
-                    
-                    if (nextMove.MustPerformOnceBeforeTransitioning)
+                    foreach (var creature in monsters)
                     {
-                        var performedAtLeastOnceField = typeof(MoveState).GetField("_performedAtLeastOnce", BindingFlags.NonPublic | BindingFlags.Instance);
-                        performedAtLeastOnceField?.SetValue(nextMove, true);
+                        if (!clonedMachines.TryGetValue(creature, out var clonedMachine))
+                        {
+                            continue;
+                        }
+
+                        var nextMove = RollPredictedMove(clonedMachine, targets, creature, rng);
+                        predictions[creature].Add(nextMove);
+
+                        if (nextMove.MustPerformOnceBeforeTransitioning)
+                        {
+                            var performedAtLeastOnceField = typeof(MoveState).GetField("_performedAtLeastOnce", BindingFlags.NonPublic | BindingFlags.Instance);
+                            performedAtLeastOnceField?.SetValue(nextMove, true);
+                        }
                     }
                 }
             }
@@ -227,6 +374,23 @@ namespace MonsterActionPredictor
                 GD.PrintErr("[MonsterActionPredictor] Error predicting moves: " + e.Message);
             }
             return predictions;
+        }
+
+        private static MoveState RollPredictedMove(MonsterMoveStateMachine clonedMachine, IEnumerable<Creature> targets, Creature creature, Rng rng)
+        {
+            var monster = creature.Monster ?? throw new InvalidOperationException("Cannot predict a move for a creature without a monster model.");
+            var originalMachine = MonsterMoveStateMachineField.GetValue(monster);
+            try
+            {
+                // RandomBranchState consults owner.Monster.MoveStateMachine.StateLog.
+                // Point it at the clone only for the duration of this synchronous simulation.
+                MonsterMoveStateMachineField.SetValue(monster, clonedMachine);
+                return clonedMachine.RollMove(targets, creature, rng);
+            }
+            finally
+            {
+                MonsterMoveStateMachineField.SetValue(monster, originalMachine);
+            }
         }
 
         private static void SetPerformedFirstMove(MonsterMoveStateMachine machine, bool value)
@@ -258,6 +422,15 @@ namespace MonsterActionPredictor
             var ctor = typeof(MonsterMoveStateMachine).GetConstructor(new[] { typeof(IEnumerable<MonsterState>), typeof(MonsterState) });
             var clone = (MonsterMoveStateMachine)ctor.Invoke(new object[] { clonedStatesList, clonedInitialState });
 
+            clone.StateLog.Clear();
+            foreach (var originalLoggedState in original.StateLog)
+            {
+                if (clone.States.TryGetValue(originalLoggedState.Id, out var clonedLoggedState))
+                {
+                    clone.StateLog.Add(clonedLoggedState);
+                }
+            }
+
             var currentStateField = typeof(MonsterMoveStateMachine).GetField("_currentState", BindingFlags.NonPublic | BindingFlags.Instance);
             var originalCurrentState = (MonsterState)currentStateField.GetValue(original);
             MonsterState clonedCurrentState = clone.States[originalCurrentState.Id];
@@ -282,30 +455,32 @@ namespace MonsterActionPredictor
             return clone;
         }
 
-        private static void StartRollMovePhase(MonsterModel monster)
+        private static void SchedulePredictionRefresh(MonsterModel monster)
         {
-            if (_pendingPredictions == 0)
+            var combatState = monster.Creature.CombatState;
+            if (combatState == null)
             {
-                _rngCounterBeforeRollMoves = monster.RunRng.MonsterAi.Counter;
-                _creaturesToPredict.Clear();
+                return;
             }
-            _pendingPredictions++;
+
+            _scheduledCombatState = combatState;
+            if (_predictionRefreshScheduled)
+            {
+                return;
+            }
+
+            _predictionRefreshScheduled = true;
+            Callable.From(FlushScheduledPredictions).CallDeferred();
         }
 
-        private static void EndRollMovePhase(MonsterModel monster)
+        private static void FlushScheduledPredictions()
         {
-            _creaturesToPredict.Add(monster.Creature);
-            _pendingPredictions--;
-
-            if (_pendingPredictions == 0)
+            _predictionRefreshScheduled = false;
+            var combatState = _scheduledCombatState;
+            _scheduledCombatState = null;
+            if (combatState != null)
             {
-                var finalRngCounter = monster.RunRng.MonsterAi.Counter;
-                LogAllPredictions(finalRngCounter);
-                foreach (var creature in _creaturesToPredict)
-                {
-                    UpdatePrediction(creature, finalRngCounter);
-                }
-                _creaturesToPredict.Clear();
+                RefreshPredictions(combatState, logPredictions: true);
             }
         }
 
@@ -318,8 +493,8 @@ namespace MonsterActionPredictor
                 {
                     var predictor = new NActionPredictor();
                     predictor.AssociatedCreature = __instance.Entity;
+                    predictor.AssociatedNode = __instance;
                     __instance.AddChild(predictor);
-                    predictor.Position = new Vector2(80, -130);
                     predictor.Visible = true;
                     Predictors[__instance.Entity] = predictor;
                     Log($"[MonsterActionPredictor] Created predictor for [{__instance.Entity.Name}][{__instance.Entity.SlotName}], total: {Predictors.Count}");
@@ -330,25 +505,26 @@ namespace MonsterActionPredictor
         [HarmonyPatch(typeof(MonsterModel), nameof(MonsterModel.RollMove))]
         public class PatchMonsterRollMove
         {
-            public static void Prefix(MonsterModel __instance)
-            {
-                StartRollMovePhase(__instance);
-            }
-
             public static void Postfix(MonsterModel __instance)
             {
-                EndRollMovePhase(__instance);
+                SchedulePredictionRefresh(__instance);
             }
         }
     }
 
     public partial class NActionPredictor : Control
     {
-        private VBoxContainer _verticalContainer;
+        private VBoxContainer _verticalContainer = null!;
         private List<HBoxContainer> _rowContainers = new List<HBoxContainer>();
-        private SceneTreeTimer _updateTimer;
+        private SceneTreeTimer? _updateTimer;
+        private NHealthBar? _healthBar;
+        private bool _positionUpdateScheduled;
 
-        public Creature AssociatedCreature { get; set; }
+        private const float ViewportPadding = 16f;
+        private const float DefaultHorizontalOffset = 18f;
+
+        public Creature AssociatedCreature { get; set; } = null!;
+        public NCreature AssociatedNode { get; set; } = null!;
 
         public override void _Ready()
         {
@@ -360,13 +536,25 @@ namespace MonsterActionPredictor
             _verticalContainer.SizeFlagsHorizontal = SizeFlags.ShrinkEnd;
             _verticalContainer.SizeFlagsVertical = SizeFlags.ShrinkCenter;
             AddChild(_verticalContainer);
+            var stateDisplay = AssociatedNode.GetNodeOrNull<NCreatureStateDisplay>("%HealthBar");
+            _healthBar = stateDisplay?.GetNodeOrNull<NHealthBar>("%HealthBar");
             Visible = true;
+            QueueAdaptivePositionUpdate();
         }
 
         public override void _EnterTree()
         {
             if (CombatManager.Instance?.StateTracker != null)
                 CombatManager.Instance.StateTracker.CombatStateChanged += OnCombatStateChanged;
+            GetViewport()?.Connect(Viewport.SignalName.SizeChanged, Callable.From(QueueAdaptivePositionUpdate));
+        }
+
+        public override void _Input(InputEvent inputEvent)
+        {
+            if (MonsterActionPredictorMod.HandlePositionDebugInput(this, inputEvent))
+            {
+                GetViewport()?.SetInputAsHandled();
+            }
         }
 
         public override void _ExitTree()
@@ -374,6 +562,7 @@ namespace MonsterActionPredictor
             if (CombatManager.Instance?.StateTracker != null)
                 CombatManager.Instance.StateTracker.CombatStateChanged -= OnCombatStateChanged;
             _updateTimer?.Dispose();
+            MonsterActionPredictorMod.UnregisterPredictor(AssociatedCreature, this);
         }
 
         private void OnCombatStateChanged(CombatState _)
@@ -384,8 +573,7 @@ namespace MonsterActionPredictor
             {
                 if (IsInstanceValid(this) && AssociatedCreature != null)
                 {
-                    var rngCounter = AssociatedCreature.Monster?.RunRng?.MonsterAi?.Counter ?? 0;
-                    MonsterActionPredictorMod.UpdatePrediction(AssociatedCreature, rngCounter);
+                    MonsterActionPredictorMod.UpdatePrediction(AssociatedCreature);
                 }
             };
         }
@@ -427,11 +615,11 @@ namespace MonsterActionPredictor
                         {
                             intentNode = NIntent.Create(0f);
                             if (intentNode == null) continue;
-                            intentNode.Modulate = new Color(0.7f, 0.7f, 0.8f, 0.5f);
                             row.AddChild(intentNode);
                         }
 
-                        intentNode.Scale = new Vector2(0.6f, 0.6f);
+                        intentNode.Modulate = new Color(0.7f, 0.7f, 0.8f, MonsterActionPredictorMod.PredictionOpacity);
+                        intentNode.Scale = Vector2.One * MonsterActionPredictorMod.PredictionScale;
 
                         var originalIntent = intents[intentIndex];
                         AbstractIntent displayIntent = originalIntent;
@@ -471,6 +659,8 @@ namespace MonsterActionPredictor
                     extraRow.QueueFree();
                     _rowContainers.RemoveAt(_rowContainers.Count - 1);
                 }
+
+                QueueAdaptivePositionUpdate();
             }
             catch (Exception e)
             {
@@ -478,7 +668,59 @@ namespace MonsterActionPredictor
             }
         }
 
-        private bool IsInstanceValid(GodotObject obj) => obj != null && GodotObject.IsInstanceValid(obj);
+        private void QueueAdaptivePositionUpdate()
+        {
+            if (_positionUpdateScheduled || !IsInsideTree())
+            {
+                return;
+            }
+
+            _positionUpdateScheduled = true;
+            Callable.From(UpdateAdaptivePosition).CallDeferred();
+        }
+
+        public void RequestPositionUpdate()
+        {
+            QueueAdaptivePositionUpdate();
+        }
+
+        private void UpdateAdaptivePosition()
+        {
+            _positionUpdateScheduled = false;
+            if (!IsInstanceValid(this) || !IsInstanceValid(AssociatedNode) || !IsInstanceValid(AssociatedNode.Hitbox) || !IsInstanceValid(_healthBar?.HpBarContainer) || !IsInstanceValid(_verticalContainer))
+            {
+                return;
+            }
+
+            var viewport = GetViewport();
+            if (viewport == null)
+            {
+                return;
+            }
+
+            var creatureBounds = AssociatedNode.Hitbox.GetGlobalRect();
+            var healthBarBounds = _healthBar!.HpBarContainer.GetGlobalRect();
+            var contentBounds = _verticalContainer.GetGlobalRect();
+            var contentSize = contentBounds.Size;
+            if (contentSize.X <= 0f || contentSize.Y <= 0f)
+            {
+                return;
+            }
+
+            var viewportRect = viewport.GetVisibleRect();
+            float safeTop = viewportRect.Position.Y + ViewportPadding;
+            float safeBottom = viewportRect.End.Y - ViewportPadding;
+
+            float targetX = healthBarBounds.End.X - contentSize.X + DefaultHorizontalOffset + MonsterActionPredictorMod.PredictionHorizontalOffset;
+
+            float targetY = creatureBounds.Position.Y + (creatureBounds.Size.Y - contentSize.Y) * 0.5f;
+            float maxY = Math.Max(safeTop, safeBottom - contentSize.Y);
+            targetY = Mathf.Clamp(targetY, safeTop, maxY);
+
+            GlobalPosition = new Vector2(targetX, targetY);
+        }
+
+        private new bool IsInstanceValid(GodotObject? obj) => obj != null && GodotObject.IsInstanceValid(obj);
 
         private int GetInitialStrengthBonus(Creature creature)
         {
@@ -507,6 +749,14 @@ namespace MonsterActionPredictor
             }
             return 0;
         }
+    }
+
+    public sealed class PredictorConfig
+    {
+        public float PredictionScale { get; set; } = 0.6f;
+        public float PredictionOpacity { get; set; } = 0.5f;
+        public bool EnablePositionDebug { get; set; }
+        public float PredictionHorizontalOffset { get; set; }
     }
 
     public class ModifiedSingleAttackIntent : SingleAttackIntent
